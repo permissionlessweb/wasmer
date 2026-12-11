@@ -29,7 +29,7 @@ use target_lexicon::Architecture;
 use wasmer_compiler::dwarf::{DwarfState, init_dwarf_unit};
 
 use wasmer_compiler::{
-    FunctionBodyData, WasmSourceMap,
+    FunctionBodyData, WasmSourceMap, memarg_memory_index,
     misc::CompiledKind,
     types::{
         function::{CompiledFunction, CompiledFunctionFrameInfo, FunctionBody},
@@ -62,8 +62,29 @@ type LocationWithCanonicalization<M: Machine> = (Location<M::GPR, M::SIMD>, Cano
 /// Stack offset tracking in bytes where we track the maximum offset.
 #[derive(Default)]
 struct TrackedStackOffset {
+    // Current bottom of the stack.
     offset: usize,
+    // The maximum stack allocation within the function.
     maximum_offset: usize,
+}
+
+// Emit a stack probe at every native page boundary in `(from, to]`.
+//
+// This prevents stack growth from skipping the guard page, ensuring that stack
+// overflows are detected instead of causing a segmentation fault on later access.
+fn emit_stack_probe<M: Machine>(
+    func_gen: &mut FuncGen<'_, M>,
+    from: usize,
+    to: usize,
+) -> Result<(), CompileError> {
+    for page in (from + 1).div_ceil(NATIVE_PAGE_SIZE)..=to / NATIVE_PAGE_SIZE {
+        let loc = func_gen
+            .machine
+            .local_on_stack((page * NATIVE_PAGE_SIZE) as i32);
+        func_gen.machine.zero_location(Size::S64, loc)?;
+        func_gen.ensure_output_size_within_limit()?;
+    }
+    Ok(())
 }
 
 impl TrackedStackOffset {
@@ -437,6 +458,9 @@ impl<'a, M: Machine> FuncGen<'a, M> {
             .value_stack
             .drain(self.value_stack.len() - stack_slots..)
             .collect_vec();
+
+        let stack_offset = self.stack_offset.get();
+        emit_stack_probe(self, stack_offset, stack_offset + return_slots * 8)?;
         let extra_slots = (0..return_slots)
             .map(|_| self.acquire_location_on_stack())
             .collect::<Result<Vec<_>, _>>()?;
@@ -525,16 +549,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
         static_area_size = static_area_size.next_multiple_of(M::STACK_ALIGNMENT);
 
         // Stack probe.
-        //
-        // `rep stosq` writes data from low address to high address and may skip the stack guard page.
-        // so here we probe it explicitly when needed.
-        for i in (sig.params().len()..n)
-            .step_by(NATIVE_PAGE_SIZE / 8)
-            .skip(1)
-        {
-            self.machine.zero_location(Size::S64, locations[i])?;
-            self.ensure_output_size_within_limit()?;
-        }
+        emit_stack_probe(self, 0, static_area_size)?;
 
         self.machine.extend_stack(static_area_size as _)?;
 
@@ -609,7 +624,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 .init_stack_loc(init_stack_loc_cnt, last_stack_loc)?;
         }
 
-        // Add the size of all locals allocated to stack.
+        // Add the size of all locals allocated to stack - already probed above.
         self.stack_offset += static_area_size - callee_saved_regs_size;
 
         Ok(locations)
@@ -772,7 +787,14 @@ impl<'a, M: Machine> FuncGen<'a, M> {
             .iter()
             .map(|(loc, _)| (*loc, CanonicalizeType::None))
             .collect_vec();
-        let extra_return_values = (0..return_value_sizes.len().saturating_sub(stack_params.len()))
+        let extra_return_value_count = return_value_sizes.len().saturating_sub(stack_params.len());
+        let stack_offset = self.stack_offset.get();
+        emit_stack_probe(
+            self,
+            stack_offset,
+            stack_offset + extra_return_value_count * 8,
+        )?;
+        let extra_return_values = (0..extra_return_value_count)
             .map(|_| -> Result<_, CompileError> {
                 Ok((self.acquire_location_on_stack()?, CanonicalizeType::None))
             })
@@ -826,6 +848,14 @@ impl<'a, M: Machine> FuncGen<'a, M> {
         if stack_unaligned != 0 {
             stack_offset += 16 - stack_unaligned;
         }
+        // The lowest part of the area allocated here holds the callee's return slots and so probe it explicitly.
+        let saved_registers_end =
+            self.stack_offset.get().next_multiple_of(M::STACK_ALIGNMENT) + used_stack;
+        emit_stack_probe(
+            self,
+            saved_registers_end,
+            saved_registers_end + stack_offset,
+        )?;
         self.machine.extend_stack(stack_offset as u32)?;
 
         #[allow(clippy::type_complexity)]
@@ -968,6 +998,8 @@ impl<'a, M: Machine> FuncGen<'a, M> {
 
         // simulate "red zone" if not supported by the platform
         self.add_assembly_comment(AssemblyComment::RedZone);
+        let stack_offset = self.stack_offset.get();
+        emit_stack_probe(self, stack_offset, stack_offset + RED_ZONE_SIZE)?;
         self.stack_offset += RED_ZONE_SIZE;
         self.machine.extend_stack(RED_ZONE_SIZE as u32)?;
 
@@ -1142,6 +1174,55 @@ impl<'a, M: Machine> FuncGen<'a, M> {
         Ok(())
     }
 
+    /// Finish the true arm and restore the inputs for an explicit or implicit else.
+    fn emit_if_block_end(&mut self, was_unreachable: bool) -> Result<(), CompileError> {
+        let frame = self.control_stack.last().unwrap();
+
+        if !was_unreachable && !frame.return_types.is_empty() {
+            self.emit_return_values(frame.value_stack_depth_after(), frame.return_types.len())?;
+        }
+
+        let frame = &self.control_stack.last_mut().unwrap();
+        let locs = self
+            .value_stack
+            .drain(frame.value_stack_depth_after()..)
+            .collect_vec();
+        self.release_locations(&locs)?;
+        let frame = &mut self.control_stack.last_mut().unwrap();
+
+        // The Else block must be provided the very same inputs as the previous If block had,
+        // and so we need to copy the already consumed stack values.
+        let ControlState::If {
+            label_else,
+            ref inputs,
+        } = frame.state
+        else {
+            panic!("Operator::Else or Operator::End must be connected to Operator::If statement");
+        };
+        for (input, _) in inputs {
+            match input {
+                Location::GPR(x) => {
+                    self.machine.reserve_gpr(*x);
+                }
+                Location::SIMD(x) => {
+                    self.machine.reserve_simd(*x);
+                }
+                Location::Memory(reg, _) => {
+                    debug_assert_eq!(reg, &self.machine.local_pointer());
+                    // These slots are already allocated, do not probe.
+                    self.stack_offset += 8;
+                }
+                _ => {}
+            }
+        }
+        self.value_stack.extend(inputs);
+
+        self.machine.jmp_unconditional(frame.label)?;
+        self.machine.emit_label(label_else)?;
+        frame.state = ControlState::Else;
+        Ok(())
+    }
+
     fn return_types_for_block(&self, block_type: WpTypeOrFuncType) -> SmallVec<[WpType; 1]> {
         match block_type {
             WpTypeOrFuncType::Empty => smallvec![],
@@ -1168,7 +1249,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
     }
 
     pub fn feed_operator(&mut self, op: Operator) -> Result<(), CompileError> {
-        let was_unreachable;
+        let mut was_unreachable;
 
         if self.unreachable_depth > 0 {
             was_unreachable = true;
@@ -1229,7 +1310,13 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                     (Location::Memory(tmp, 0), Some(tmp))
                 };
 
-                self.machine.emit_relaxed_mov(Size::S64, src, loc)?;
+                // Narrow moves NaN-box f32 values when loading them into RISC-V FPRs.
+                let size = if ty == WpType::F32 {
+                    Size::S32
+                } else {
+                    Size::S64
+                };
+                self.machine.emit_relaxed_mov(size, src, loc)?;
 
                 if let Some(tmp) = tmp {
                     self.machine.release_gpr(tmp);
@@ -2596,21 +2683,6 @@ impl<'a, M: Machine> FuncGen<'a, M> {
 
                 let cond = self.pop_value_released()?.0;
 
-                /* We might hit a situation where an Operator::If is missing an Operator::Else. In such a situation,
-                the result value just fallthrough from the If block inputs! However, we don't know the information upfront. */
-                if param_types.len() == return_types.len() {
-                    for (input, return_value) in self
-                        .value_stack
-                        .iter()
-                        .rev()
-                        .take(param_types.len())
-                        .zip(self.value_stack.iter().rev().skip(param_types.len()))
-                    {
-                        self.machine
-                            .emit_relaxed_mov(Size::S64, input.0, return_value.0)?;
-                    }
-                }
-
                 let frame = ControlFrame {
                     state: ControlState::If {
                         label_else,
@@ -2637,54 +2709,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                     label_else,
                 )?;
             }
-            Operator::Else => {
-                let frame = self.control_stack.last().unwrap();
-
-                if !was_unreachable && !frame.return_types.is_empty() {
-                    self.emit_return_values(
-                        frame.value_stack_depth_after(),
-                        frame.return_types.len(),
-                    )?;
-                }
-
-                let frame = &self.control_stack.last_mut().unwrap();
-                let locs = self
-                    .value_stack
-                    .drain(frame.value_stack_depth_after()..)
-                    .collect_vec();
-                self.release_locations(&locs)?;
-                let frame = &mut self.control_stack.last_mut().unwrap();
-
-                // The Else block must be provided the very same inputs as the previous If block had,
-                // and so we need to copy the already consumed stack values.
-                let ControlState::If {
-                    label_else,
-                    ref inputs,
-                } = frame.state
-                else {
-                    panic!("Operator::Else must be connected to Operator::If statement");
-                };
-                for (input, _) in inputs {
-                    match input {
-                        Location::GPR(x) => {
-                            self.machine.reserve_gpr(*x);
-                        }
-                        Location::SIMD(x) => {
-                            self.machine.reserve_simd(*x);
-                        }
-                        Location::Memory(reg, _) => {
-                            debug_assert_eq!(reg, &self.machine.local_pointer());
-                            self.stack_offset += 8;
-                        }
-                        _ => {}
-                    }
-                }
-                self.value_stack.extend(inputs);
-
-                self.machine.jmp_unconditional(frame.label)?;
-                self.machine.emit_label(label_else)?;
-                frame.state = ControlState::Else;
-            }
+            Operator::Else => self.emit_if_block_end(was_unreachable)?,
             // `TypedSelect` must be used for extern refs so ref counting should
             // be done with TypedSelect. But otherwise they're the same.
             Operator::TypedSelect { .. } | Operator::Select => {
@@ -2788,7 +2813,12 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                     .collect_vec();
                 for (i, phi_param) in phi_params.into_iter().enumerate() {
                     let loc = self.acquire_location(&param_types[i])?;
-                    self.machine.emit_relaxed_mov(Size::S64, phi_param.0, loc)?;
+                    let size = if param_types[i] == WpType::F32 {
+                        Size::S32
+                    } else {
+                        Size::S64
+                    };
+                    self.machine.emit_relaxed_mov(size, phi_param.0, loc)?;
                     self.value_stack.push((loc, phi_param.1));
                 }
 
@@ -3033,7 +3063,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3058,7 +3088,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::F32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3083,7 +3113,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3108,7 +3138,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3133,7 +3163,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3158,7 +3188,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3182,7 +3212,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3206,7 +3236,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let (target_value, canonicalize) = self.pop_value_released()?;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3232,7 +3262,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3256,7 +3286,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3281,7 +3311,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3306,7 +3336,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::F64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3331,7 +3361,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3356,7 +3386,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3381,7 +3411,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3406,7 +3436,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3431,7 +3461,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3456,7 +3486,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3481,7 +3511,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_addr = self.pop_value_released()?.0;
 
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3505,7 +3535,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let (target_value, canonicalize) = self.pop_value_released()?;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3531,7 +3561,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3555,7 +3585,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3579,7 +3609,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3784,6 +3814,15 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 self.pop_value_released()?;
             }
             Operator::End => {
+                // ControlState::If is reached iff we've got an if with implicit (missing) Operator::Else that
+                // just returns (propagates) the input values (note IF can have zero input values).
+                let frame = &self.control_stack.last().unwrap();
+                if matches!(frame.state, ControlState::If { .. }) {
+                    self.emit_if_block_end(was_unreachable)?;
+                    // The implicit false arm is reachable even if the true arm
+                    // branched or trapped. End must emit its results and cleanup.
+                    was_unreachable = false;
+                }
                 let frame = self.control_stack.pop().unwrap();
 
                 if !was_unreachable && !frame.return_types.is_empty() {
@@ -3807,22 +3846,18 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                     }
                     self.machine.emit_ret()?;
                 } else {
-                    let released = &self.value_stack.clone()[frame.value_stack_depth_after()..];
-                    self.release_locations(released)?;
-                    self.value_stack.truncate(frame.value_stack_depth_after());
+                    let released = self.value_stack.split_off(frame.value_stack_depth_after());
+                    self.release_locations(&released)?;
 
                     if !matches!(frame.state, ControlState::Loop) {
                         self.machine.emit_label(frame.label)?;
                     }
 
-                    if let ControlState::If { label_else, .. } = frame.state {
-                        self.machine.emit_label(label_else)?;
-                    }
-
-                    // At this point the return values are properly sitting in the value_stack and are properly canonicalized.
+                    // At this point the return values are properly sitting in the value_stack and
+                    // are properly canonicalized.
                 }
             }
-            Operator::AtomicFence => {
+            Operator::AtomicFence { .. } => {
                 // Fence is a nop.
                 //
                 // Fence was added to preserve information about fences from
@@ -3837,7 +3872,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3862,7 +3897,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3887,7 +3922,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3911,7 +3946,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3935,7 +3970,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3959,7 +3994,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -3984,7 +4019,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4009,7 +4044,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4034,7 +4069,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4059,7 +4094,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4083,7 +4118,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4107,7 +4142,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4131,7 +4166,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4155,7 +4190,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let target_value = self.pop_value_released()?.0;
                 let target_addr = self.pop_value_released()?.0;
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4181,7 +4216,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4208,7 +4243,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4235,7 +4270,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4262,7 +4297,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4289,7 +4324,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4316,7 +4351,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4343,7 +4378,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4370,7 +4405,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4397,7 +4432,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4424,7 +4459,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4451,7 +4486,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4478,7 +4513,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4505,7 +4540,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4532,7 +4567,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4559,7 +4594,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4586,7 +4621,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4613,7 +4648,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4640,7 +4675,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4667,7 +4702,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4694,7 +4729,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4721,7 +4756,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4748,7 +4783,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4775,7 +4810,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4802,7 +4837,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4829,7 +4864,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4856,7 +4891,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4883,7 +4918,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4910,7 +4945,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4937,7 +4972,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4964,7 +4999,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -4991,7 +5026,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5018,7 +5053,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5045,7 +5080,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5072,7 +5107,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5099,7 +5134,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5126,7 +5161,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5153,7 +5188,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5180,7 +5215,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5207,7 +5242,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5234,7 +5269,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5261,7 +5296,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5288,7 +5323,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5316,7 +5351,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5345,7 +5380,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5374,7 +5409,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5403,7 +5438,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I32)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5432,7 +5467,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5461,7 +5496,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5490,7 +5525,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let ret = self.acquire_location(&WpType::I64)?;
                 self.value_stack.push((ret, CanonicalizeType::None));
                 self.op_memory(
-                    MemoryIndex::from_u32(memarg.memory),
+                    MemoryIndex::from_u32(memarg_memory_index(memarg)?),
                     |this,
                      need_check,
                      imported_memories,
@@ -5883,7 +5918,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let dst = self.value_stack.pop().unwrap();
                 let dst = self.fold_atomic_mem_addr(dst, memarg)?;
 
-                let memory_index = MemoryIndex::new(memarg.memory as usize);
+                let memory_index = MemoryIndex::new(memarg_memory_index(memarg)? as usize);
                 let (memory_atomic_wait32, index_arg) =
                     if let Some(local_index) = self.module.local_memory_index(memory_index) {
                         (
@@ -5933,7 +5968,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let dst = self.value_stack.pop().unwrap();
                 let dst = self.fold_atomic_mem_addr(dst, memarg)?;
 
-                let memory_index = MemoryIndex::new(memarg.memory as usize);
+                let memory_index = MemoryIndex::new(memarg_memory_index(memarg)? as usize);
                 let (memory_atomic_wait64, index_arg) =
                     if let Some(local_index) = self.module.local_memory_index(memory_index) {
                         (
@@ -5982,7 +6017,7 @@ impl<'a, M: Machine> FuncGen<'a, M> {
                 let dst = self.value_stack.pop().unwrap();
                 let dst = self.fold_atomic_mem_addr(dst, memarg)?;
 
-                let memory_index = MemoryIndex::new(memarg.memory as usize);
+                let memory_index = MemoryIndex::new(memarg_memory_index(memarg)? as usize);
                 let (memory_atomic_notify, index_arg) =
                     if let Some(local_index) = self.module.local_memory_index(memory_index) {
                         (
@@ -6134,11 +6169,13 @@ impl<'a, M: Machine> FuncGen<'a, M> {
         self.output_reporter.finish(body.len())?;
 
         if let Some(callbacks) = self.config.callbacks.as_ref() {
-            callbacks.obj_memory_buffer(
-                &CompiledKind::Local(self.local_func_index, self.function_name.clone()),
-                &self.module.hash_string(),
-                &body,
-            );
+            if !self.config.experimental_artifact {
+                callbacks.obj_memory_buffer(
+                    &CompiledKind::Local(self.local_func_index, self.function_name.clone()),
+                    &self.module.hash_string(),
+                    &body,
+                );
+            }
             callbacks.asm_memory_buffer(
                 &CompiledKind::Local(self.local_func_index, self.function_name.clone()),
                 &self.module.hash_string(),
@@ -6156,17 +6193,22 @@ impl<'a, M: Machine> FuncGen<'a, M> {
         };
         if self.config.experimental_artifact {
             let maximum_stack_usage = function.maximum_stack_usage;
-            Ok(CompileOutput::Object(
-                elf::emit_local_function(
-                    target,
-                    self.local_func_index,
-                    function,
-                    fde,
-                    #[cfg(feature = "unwind")]
-                    self.dwarf_state,
-                )?,
-                maximum_stack_usage,
-            ))
+            let object = elf::emit_local_function(
+                target,
+                self.local_func_index,
+                function,
+                fde,
+                #[cfg(feature = "unwind")]
+                self.dwarf_state,
+            )?;
+            if let Some(callbacks) = self.config.callbacks.as_ref() {
+                callbacks.obj_memory_buffer(
+                    &CompiledKind::Local(self.local_func_index, self.function_name.clone()),
+                    &self.module.hash_string(),
+                    &object,
+                );
+            }
+            Ok(CompileOutput::Object(object, maximum_stack_usage))
         } else {
             Ok(CompileOutput::InMemory((function, fde)))
         }

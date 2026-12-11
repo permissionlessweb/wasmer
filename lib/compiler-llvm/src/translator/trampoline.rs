@@ -88,13 +88,7 @@ impl FuncTrampoline {
         let target_data: inkwell::targets::TargetData = target_machine.get_target_data();
         module.set_triple(&target_triple);
         module.set_data_layout(&target_data.get_data_layout());
-        let intrinsics = Intrinsics::declare(
-            &module,
-            &self.ctx,
-            &target_data,
-            &self.target_triple,
-            &self.binary_fmt,
-        );
+        let intrinsics = Intrinsics::declare(&module, &self.ctx, &target_data, &self.target_triple);
 
         let m0_is_enabled = enable_m0_optimization(config, &compile_info.memory_styles);
         let (callee_ty, callee_attrs) =
@@ -132,6 +126,7 @@ impl FuncTrampoline {
         // trampoline boundary and cause Rust to complain about a foreign exception being thrown.
         trampoline_func.add_attribute(AttributeLoc::Function, intrinsics.nounwind);
         trampoline_func.add_attribute(AttributeLoc::Function, intrinsics.frame_pointer);
+        trampoline_func.add_attribute(AttributeLoc::Function, intrinsics.stack_probe);
         self.generate_trampoline(
             config,
             compile_info,
@@ -261,13 +256,7 @@ impl FuncTrampoline {
         let target_triple = target_machine.get_triple();
         module.set_triple(&target_triple);
         module.set_data_layout(&target_data.get_data_layout());
-        let intrinsics = Intrinsics::declare(
-            &module,
-            &self.ctx,
-            &target_data,
-            &self.target_triple,
-            &self.binary_fmt,
-        );
+        let intrinsics = Intrinsics::declare(&module, &self.ctx, &target_data, &self.target_triple);
 
         let (trampoline_ty, trampoline_attrs) =
             self.abi
@@ -285,6 +274,7 @@ impl FuncTrampoline {
         for (attr, attr_loc) in trampoline_attrs {
             trampoline_func.add_attribute(attr_loc, attr);
         }
+        trampoline_func.add_attribute(AttributeLoc::Function, intrinsics.stack_probe);
         if !config.experimental_artifact {
             trampoline_func
                 .as_global_value()
